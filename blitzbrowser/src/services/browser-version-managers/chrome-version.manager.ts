@@ -90,14 +90,19 @@ export class ChromeVersionManager implements BrowserVersionManager {
     async loadVersions(): Promise<void> {
         this.#default_executable_path ||= await puppeteer.executablePath();
 
-        const chrome_testing_versions: ChromeTestingVersions = await (await fetch('https://googlechromelabs.github.io/chrome-for-testing/known-good-versions.json')).json();
+        // Only browserVersion= needs this list; the default Chrome is in the image.
+        try {
+            const chrome_testing_versions: ChromeTestingVersions = await (await fetch('https://googlechromelabs.github.io/chrome-for-testing/known-good-versions.json', { signal: AbortSignal.timeout(10_000) })).json();
 
-        this.#chrome_versions = new Set(chrome_testing_versions.versions.filter(v => {
-            const args = v.version.split('.');
+            this.#chrome_versions = new Set(chrome_testing_versions.versions.filter(v => {
+                const args = v.version.split('.');
 
-            return parseInt(args[0]) >= 116; // Versions before 116 are not working
-        }).map(v => v.version));
-        this.#latest_version = chrome_testing_versions.versions[chrome_testing_versions.versions.length - 1].version;
+                return parseInt(args[0]) >= 116; // Versions before 116 are not working
+            }).map(v => v.version));
+            this.#latest_version = chrome_testing_versions.versions[chrome_testing_versions.versions.length - 1].version;
+        } catch (e) {
+            this.#logger.warn(`Could not load the list of Chrome versions, keeping the previous one: ${e?.message}`);
+        }
     }
 
 }

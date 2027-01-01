@@ -143,7 +143,7 @@ class BrowserInstanceProcess {
 
         await new Promise((resolve) => { setTimeout(resolve, 100); });
 
-        this.#fluxbox_process = spawn('fluxbox', ['-display', this.#display], { stdio: 'inherit' });;
+        this.#fluxbox_process = spawn('fluxbox', ['-display', this.#display], { stdio: 'ignore' });
     }
 
     #createVNCProcess() {
@@ -154,7 +154,7 @@ class BrowserInstanceProcess {
         this.#x11vnc_process = spawn('x11vnc', [
             '-display', this.#display,
             '-nopw',        // No Password
-            '-listen', '0.0.0.0',
+            '-listen', '127.0.0.1', // Only the VNC gateway, which checks the API key, connects
             '-rfbport', `${this.#vnc_port}`,
             '-forever',     // Doesn't close vnc server when client disconnect
             '-shared',      // Allow multiple clients to connect
@@ -173,7 +173,9 @@ class BrowserInstanceProcess {
             headless: false,
             executablePath: this.#browser_executable_path,
             userDataDir: this.#user_data_folder,
-            dumpio: true,
+            // Chrome's own output is a log line per console message on noisy pages.
+            dumpio: process.env.CHROME_DUMPIO === 'true',
+            downloadBehavior: { policy: 'deny' },
             handleSIGTERM: false,
             args: [
                 `--remote-debugging-port=${this.#cdp_port}`,
@@ -195,6 +197,8 @@ class BrowserInstanceProcess {
                 '--disable-extensions',
                 '--disable-signin-promo',
                 '--disable-gpu',
+                // A page that allocates without end loses its own tab, not the box.
+                '--js-flags=--max-old-space-size=1024',
                 '--metrics-recording-only', // Record metrics, but doesn't report them
                 // One flag: Chrome only honours the last --disable-features.
                 '--disable-features=TranslateUI,PersistentHistograms', // Translate UI; BrowserMetrics files on disk

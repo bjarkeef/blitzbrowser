@@ -44,10 +44,16 @@ export class BrowserInstanceWebSocketGateway implements OnModuleInit {
     }
 
     #sendBrowserInstancesStatus() {
+        if (this.#websockets.size === 0) {
+            return;
+        }
+
         const json = JSON.stringify(this.browser_pool_service.browser_instances.map(bi => bi.status));
 
         this.#websockets.forEach((websocket) => {
-            websocket.send(json);
+            if (websocket.readyState === WebSocket.OPEN) {
+                websocket.send(json);
+            }
         });
     }
 

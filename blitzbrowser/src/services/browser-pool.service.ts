@@ -4,6 +4,7 @@ import * as EventEmitter from 'events';
 import { ModuleRef } from '@nestjs/core';
 import { MaxBrowserReachedError } from 'src/errors/max-browser-reached.error';
 import { findStaleInstanceIds } from './browser-reaper.util';
+import { readLimits } from './env.util';
 
 type PoolServiceEvents = {
   browser_instance_created: [BrowserInstance];
@@ -13,6 +14,7 @@ export interface BrowserPoolInstanceInfo {
   id: string;
   created_at: string;
   age_ms: number;
+  idle_ms: number;
   in_use: boolean;
 }
 
@@ -35,9 +37,8 @@ export class BrowserPoolService extends EventEmitter<PoolServiceEvents> implemen
   readonly #started_at = new Date().toISOString();
   readonly #tags: { [key: string]: string; } = {};
 
-  readonly max_browser_instances = parseInt(process.env.MAX_BROWSER_INSTANCES || '99');
-  readonly #max_lifetime_ms = parseInt(process.env.BROWSER_MAX_LIFETIME_MS || '3600000');
-  readonly #reap_interval_ms = parseInt(process.env.BROWSER_REAP_INTERVAL_MS || '60000');
+  readonly #limits = readLimits();
+  readonly max_browser_instances = this.#limits.max_browser_instances;
   #reap_timer: NodeJS.Timeout | undefined;
 
   readonly #browser_instances = new Map<string, BrowserInstance>();
@@ -62,6 +63,7 @@ export class BrowserPoolService extends EventEmitter<PoolServiceEvents> implemen
       id: i.id,
       created_at: i.created_at,
       age_ms: now - new Date(i.created_at).getTime(),
+      idle_ms: i.idle_ms,
       in_use: i.in_use,
     }));
     return {
@@ -105,11 +107,13 @@ export class BrowserPoolService extends EventEmitter<PoolServiceEvents> implemen
       this.shutdown();
     });
 
-    if (this.#max_lifetime_ms > 0) {
+    const { max_lifetime_ms, idle_timeout_ms, reap_interval_ms } = this.#limits;
+
+    if (max_lifetime_ms > 0 || idle_timeout_ms > 0) {
       this.logger.log(
-        `Max-lifetime reaper enabled: ${this.#max_lifetime_ms}ms cap, sweeping every ${this.#reap_interval_ms}ms.`,
+        `Reaper enabled: ${max_lifetime_ms}ms max lifetime, ${idle_timeout_ms}ms max idle (0 = off), sweeping every ${reap_interval_ms}ms.`,
       );
-      this.#reap_timer = setInterval(() => this.reapStaleInstances(), this.#reap_interval_ms);
+      this.#reap_timer = setInterval(() => this.reapStaleInstances(), reap_interval_ms);
       this.#reap_timer.unref();
     }
   }
@@ -120,15 +124,16 @@ export class BrowserPoolService extends EventEmitter<PoolServiceEvents> implemen
 
   reapStaleInstances() {
     const staleIds = findStaleInstanceIds(
-      this.browser_instances.map((i) => ({ id: i.id, created_at: i.created_at, in_use: i.in_use })),
+      this.browser_instances.map((i) => ({ id: i.id, created_at: i.created_at, in_use: i.in_use, idle_ms: i.idle_ms })),
       Date.now(),
-      this.#max_lifetime_ms,
+      this.#limits.max_lifetime_ms,
+      this.#limits.idle_timeout_ms,
     );
     for (const id of staleIds) {
       const instance = this.getBrowserInstanceById(id);
       if (!instance) continue;
       this.logger.warn(
-        `Reaping stale browser instance ${id} (exceeded max lifetime ${this.#max_lifetime_ms}ms).`,
+        `Reaping stale browser instance ${id} (created ${instance.created_at}, idle for ${instance.idle_ms}ms).`,
       );
       void instance.close();
     }
@@ -140,7 +145,7 @@ export class BrowserPoolService extends EventEmitter<PoolServiceEvents> implemen
       return;
     }
 
-    if(this.#browser_instances.size === this.max_browser_instances) {
+    if (this.#browser_instances.size >= this.max_browser_instances) {
       throw new MaxBrowserReachedError();
     }
 
@@ -174,23 +179,28 @@ export class BrowserPoolService extends EventEmitter<PoolServiceEvents> implemen
 
     this.logger.log('Shutdown requested.');
 
-    for (const browser_instance of this.#browser_instances.values()) {
-      if (browser_instance.in_use) {
-        continue;
-      }
+    // Running scans get a little time to finish, then their browsers are closed
+    // here rather than cut off by Docker's SIGKILL. The container's
+    // stop_grace_period must be longer than this (see docker-compose.yml).
+    const drain_until = Date.now() + this.#limits.shutdown_drain_ms;
 
-      await browser_instance.close();
-    }
+    this.logger.log(`Waiting up to ${this.#limits.shutdown_drain_ms}ms for ${this.#browser_instances.size} browser instance(s).`);
 
-    setInterval(async () => {
-      if (this.#browser_instances.size !== 0) {
-        this.logger.log(`Waiting for ${this.#browser_instances.size} browser instance(s) to close.`);
+    const interval_id = setInterval(() => {
+      if (this.#browser_instances.size === 0) {
+        clearInterval(interval_id);
+        this.logger.log(`All browser instances are closed.`);
+        process.exit(0);
         return;
       }
 
-      this.logger.log(`All browser instances are closed.`);
+      const drained = Date.now() >= drain_until;
 
-      process.exit(0);
+      for (const browser_instance of this.#browser_instances.values()) {
+        if (drained || !browser_instance.in_use) {
+          void browser_instance.close(); // Does nothing the second time.
+        }
+      }
     }, 200);
   }
 

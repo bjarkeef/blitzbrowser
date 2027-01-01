@@ -13,7 +13,7 @@ export class VNCWebSocketGateway {
     connectVNC(websocket_client: WebSocket, browser_instance: BrowserInstance) {
         const tcp_client = new net.Socket();
 
-        tcp_client.connect(browser_instance.vnc_port, 'localhost', () => {
+        tcp_client.connect(browser_instance.vnc_port, '127.0.0.1', () => {
             this.#logger.log(`Connected websocket to browser instance ${browser_instance.id}`);
         });
 

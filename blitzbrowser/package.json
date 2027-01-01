@@ -1,11 +1,11 @@
 {
   "name": "@blitzbrowser/blitzbrowser",
-  "version": "1.6.0-reaper.2",
+  "version": "1.6.0-reaper.3",
   "description": "Deploying, scaling and managing headful browsers in docker.",
   "license": "Apache-2.0",
   "main": "./dist/index.js",
   "repository": {
-    "url": "https://github.com/blitzbrowser/blitzbrowser"
+    "url": "https://github.com/bjarkeef/blitzbrowser"
   },
   "scripts": {
     "build": "rm -rf ./dist && nest build",
@@ -63,6 +63,9 @@
       "ts"
     ],
     "rootDir": "src",
+    "moduleNameMapper": {
+      "^src/(.*)$": "<rootDir>/$1"
+    },
     "testRegex": ".*\\.spec\\.ts$",
     "transform": {
       "^.+\\.(t|j)s$": "ts-jest"

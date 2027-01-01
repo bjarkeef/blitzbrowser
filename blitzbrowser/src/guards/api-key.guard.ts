@@ -1,5 +1,6 @@
 import { CanActivate, ExecutionContext, Injectable, UnauthorizedException } from '@nestjs/common';
 import { Reflector } from '@nestjs/core';
+import { createHash, timingSafeEqual } from 'crypto';
 import { IncomingMessage } from 'http';
 import { IS_AUTHENTICATION_REQUIRED } from 'src/decorators/authentication.decorator';
 
@@ -25,11 +26,12 @@ export class ApiKeyGuard implements CanActivate {
             context.getClass(),
         ]);
 
-        if (!is_authentication_required) return true;
+        // Open only when a route says so: one without a decorator needs the key.
+        if (is_authentication_required === false) return true;
 
         const request = context.switchToHttp().getRequest();
 
-        if (request.headers[ApiKeyGuard.API_KEY_HEADER] !== this.#api_key) {
+        if (!this.#isApiKey(request.headers[ApiKeyGuard.API_KEY_HEADER])) {
             throw new UnauthorizedException('Invalid API Key.');
         }
 
@@ -41,15 +43,22 @@ export class ApiKeyGuard implements CanActivate {
             return true;
         }
 
-        if (request.headers[ApiKeyGuard.API_KEY_HEADER] === this.#api_key) {
+        if (this.#isApiKey(request.headers[ApiKeyGuard.API_KEY_HEADER])) {
             return true;
         }
 
-        if (url.searchParams.get(ApiKeyGuard.API_KEY_PARAM) === this.#api_key) {
-            return true;
-        }
-
-        return false;
+        // A key in the URL ends up in logs and error messages. Kept until every
+        // client sends the header; ALLOW_API_KEY_IN_URL=false turns it off.
+        return process.env.ALLOW_API_KEY_IN_URL !== 'false'
+            && this.#isApiKey(url.searchParams.get(ApiKeyGuard.API_KEY_PARAM));
     }
 
+    #isApiKey(value: unknown): boolean {
+        return typeof value === 'string' && timingSafeEqual(sha256(value), sha256(this.#api_key));
+    }
+
+}
+
+function sha256(value: string): Buffer {
+    return createHash('sha256').update(value).digest();
 }
