@@ -11,13 +11,13 @@ describe('reaper wiring contract', () => {
     const closed: string[] = [];
     const instances = new Map(
       [
-        { id: 'fresh', created_at: '2026-05-30T11:59:00.000Z', in_use: false },
-        { id: 'zombie', created_at: '2026-05-30T10:00:00.000Z', in_use: true },
+        { id: 'fresh', created_at: '2026-05-30T11:59:00.000Z', in_use: false, idle_ms: 0 },
+        { id: 'zombie', created_at: '2026-05-30T10:00:00.000Z', in_use: true, idle_ms: 0 },
       ].map((i) => [i.id, { ...i, close: () => { closed.push(i.id); } }]),
     );
 
     const staleIds = findStaleInstanceIds(
-      [...instances.values()].map((i) => ({ id: i.id, created_at: i.created_at, in_use: i.in_use })),
+      [...instances.values()].map((i) => ({ id: i.id, created_at: i.created_at, in_use: i.in_use, idle_ms: i.idle_ms })),
       now,
       3_600_000,
     );

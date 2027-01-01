@@ -9,7 +9,17 @@ import { UserDataService } from 'src/services/user-data.service';
 import * as fsPromise from 'fs/promises';
 import { TimezoneService } from 'src/services/timezone.service';
 import { BrowserPoolService, BrowserPoolStatus } from 'src/services/browser-pool.service';
+import { killProcessesUsing, killProcessTree } from './process-tree.util';
 import { guardedLookup, isBlockedHostname, PRIVATE_NETWORKS_ALLOWED } from 'src/services/network-guard.util';
+
+/** How long a browser may take to close by itself before it is killed. */
+const CLOSE_TIMEOUT_MS = 10_000;
+
+/** How long Chrome may take to open its DevTools port: cold starts compete for the CPU. */
+const LAUNCH_TIMEOUT_MS = 15_000;
+
+/** How long the proxy may take to close its connections. */
+const PROXY_CLOSE_TIMEOUT_MS = 5_000;
 
 interface Stats {
   trgRxBytes: number;
@@ -149,6 +159,8 @@ export class BrowserInstance extends EventEmitter<BrowserInstanceEvents> {
 
   readonly #created_at = new Date().toISOString();
 
+  #last_activity_ms = Date.now();
+
   #connection_options: ConnectionOptions | undefined;
 
   #tunnel: Tunnel;
@@ -184,6 +196,15 @@ export class BrowserInstance extends EventEmitter<BrowserInstanceEvents> {
 
   get created_at() {
     return this.#created_at;
+  }
+
+  /** Time since the last CDP message in either direction. */
+  get idle_ms() {
+    return Date.now() - this.#last_activity_ms;
+  }
+
+  get #closing() {
+    return typeof this.#completion_tasks_started_at === 'string';
   }
 
   get cdp_terminated() {
@@ -252,6 +273,11 @@ export class BrowserInstance extends EventEmitter<BrowserInstanceEvents> {
 
       await fsPromise.mkdir(this.#user_data_folder, { recursive: true });
 
+      if (this.#closing) {
+        await this.#cleanUpLateStart();
+        return;
+      }
+
       this.#cdp_port = BrowserInstance.#PORT_POOL.getAvailablePort();
       this.#vnc_port = BrowserInstance.#PORT_POOL.getAvailablePort();
 
@@ -265,6 +291,13 @@ export class BrowserInstance extends EventEmitter<BrowserInstanceEvents> {
         })()
       ]);
 
+      // Closed meanwhile: its ports and its place in the pool are already given
+      // back, so nothing would own what we start now.
+      if (this.#closing) {
+        await this.#cleanUpLateStart();
+        return;
+      }
+
       await this.#launchProcess();
 
       this.#sendBrowserInstanceStatus();
@@ -272,6 +305,13 @@ export class BrowserInstance extends EventEmitter<BrowserInstanceEvents> {
       this.#logger.error('Error while doing preparation tasks', e?.stack || e);
       this.close();
     }
+  }
+
+  /** What the preparation made after close() had already cleaned up. */
+  async #cleanUpLateStart() {
+    this.#logger.log('Closed while preparing. Not launching.');
+    await this.#closeProxyServer();
+    await fsPromise.rm(this.#user_data_folder, { recursive: true, force: true });
   }
 
   async #downloadUserData() {
@@ -357,7 +397,7 @@ export class BrowserInstance extends EventEmitter<BrowserInstanceEvents> {
   }
 
   async close() {
-    if (typeof this.#completion_tasks_started_at === 'string') {
+    if (this.#closing) {
       return;
     }
 
@@ -371,13 +411,7 @@ export class BrowserInstance extends EventEmitter<BrowserInstanceEvents> {
       this.#logger.log('Killing process');
 
       try {
-        await new Promise((res) => {
-          this.#browser_instance_process.once('exit', () => {
-            res(undefined);
-          });
-
-          this.#browser_instance_process.kill();
-        });
+        await this.#terminateProcess();
       } catch (e) {
         this.#logger.error('Error while killing process', e?.stack);
       }
@@ -385,19 +419,16 @@ export class BrowserInstance extends EventEmitter<BrowserInstanceEvents> {
       this.#logger.log('Process already killed.');
     }
 
+    if (this.#browser_instance_process) {
+      killProcessesUsing(this.#user_data_folder);
+    }
+
     if (this.#cdp_websocket) {
       this.#logger.log('Closing cdp websocket.');
       this.#cdp_websocket.close();
     }
 
-    if (this.#proxy_server) {
-      this.#logger.log('Closing proxy server.');
-      try {
-        await this.#proxy_server.close(true);
-      } catch (e) {
-        this.#logger.error('Error while closing proxy server', e?.stack);
-      }
-    }
+    await this.#closeProxyServer();
 
     try {
       await this.#uploadUserData();
@@ -414,6 +445,49 @@ export class BrowserInstance extends EventEmitter<BrowserInstanceEvents> {
 
     this.#logger.log('Completion tasks terminated.');
     this.emit('terminated');
+  }
+
+  /** Asks the browser to close, and kills it and all it started if it doesn't. */
+  async #terminateProcess() {
+    const child = this.#browser_instance_process;
+
+    await new Promise((res) => {
+      const timeout_id = setTimeout(() => {
+        this.#logger.warn(`Process still alive ${CLOSE_TIMEOUT_MS} ms after SIGTERM. Killing it.`);
+        killProcessTree(child.pid);
+        res(undefined);
+      }, CLOSE_TIMEOUT_MS);
+
+      child.once('exit', () => {
+        clearTimeout(timeout_id);
+        res(undefined);
+      });
+
+      child.kill();
+    });
+  }
+
+  async #closeProxyServer() {
+    if (!this.#proxy_server) {
+      return;
+    }
+
+    this.#logger.log('Closing proxy server.');
+
+    let timeout_id: NodeJS.Timeout;
+
+    try {
+      await Promise.race([
+        this.#proxy_server.close(true),
+        new Promise((_, rej) => {
+          timeout_id = setTimeout(() => rej(new Error('Timed out.')), PROXY_CLOSE_TIMEOUT_MS);
+        }),
+      ]);
+    } catch (e) {
+      this.#logger.error('Error while closing proxy server', e?.stack);
+    } finally {
+      clearTimeout(timeout_id);
+    }
   }
 
   async #uploadUserData() {
@@ -483,7 +557,7 @@ export class BrowserInstance extends EventEmitter<BrowserInstanceEvents> {
 
     const start = Date.now();
 
-    do {
+    while (!this.#closing && Date.now() - start < LAUNCH_TIMEOUT_MS) {
       try {
         const response = await fetch(`http://127.0.0.1:${this.#cdp_port}/json/version`, { signal: AbortSignal.timeout(350) });
 
@@ -497,7 +571,7 @@ export class BrowserInstance extends EventEmitter<BrowserInstanceEvents> {
           continue;
         }
 
-        this.#cdp_websocket = new WebSocket(data.webSocketDebuggerUrl);
+        this.#cdp_websocket = new WebSocket(data.webSocketDebuggerUrl, { handshakeTimeout: 5000 });
 
         await new Promise((res, rej) => {
           this.#cdp_websocket.on('error', err => {
@@ -514,12 +588,15 @@ export class BrowserInstance extends EventEmitter<BrowserInstanceEvents> {
               this.emit('cdp_terminated');
             });
 
+            this.#last_activity_ms = Date.now();
             this.#cdp_channel = this.#tunnel.createChannel(BrowserInstance.CDP_CHANNEL_ID, data => {
-              this.#cdp_websocket.send(data.toString('utf8'), { binary: false });
+              this.#last_activity_ms = Date.now();
+              this.#cdp_websocket.send(data, { binary: false });
             });
 
             this.#cdp_websocket.on('message', (data) => {
-              this.#cdp_channel.send(data.toString('utf8'));
+              this.#last_activity_ms = Date.now();
+              this.#cdp_channel.send(data as Buffer);
             });
 
             res(undefined);
@@ -530,9 +607,11 @@ export class BrowserInstance extends EventEmitter<BrowserInstanceEvents> {
       } catch (e) {
         await new Promise(r => setTimeout(r, 20));
       }
-    } while (Date.now() - start < 8000); // 8 seconds
+    }
 
-    this.#logger.error('CDP websocket failed to connect. Closing.');
+    if (!this.#closing) {
+      throw new Error(`CDP websocket failed to connect within ${LAUNCH_TIMEOUT_MS} ms.`);
+    }
   }
 
   get status() {
@@ -562,12 +641,10 @@ export class BrowserInstance extends EventEmitter<BrowserInstanceEvents> {
       return false;
     }
 
-    try {
-      process.kill(this.#browser_instance_process.pid, 0);
-      return true;
-    } catch (e) {
-      return false;
-    }
+    // No pid: it never started. An exit code or signal: it is gone.
+    return this.#browser_instance_process.pid !== undefined
+      && this.#browser_instance_process.exitCode === null
+      && this.#browser_instance_process.signalCode === null;
   }
 
 }

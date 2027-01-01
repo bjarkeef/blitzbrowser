@@ -14,9 +14,9 @@ export class BrowserVersionService implements OnModuleInit {
 
     @Interval(4 * 60 * 60 * 1000) // 4 hours
     async onModuleInit() {
-        await this.#chrome_version_manager.loadVersions();
-
         this.#browser_version_managers.set(this.#chrome_version_manager.family, this.#chrome_version_manager);
+
+        await this.#chrome_version_manager.loadVersions();
     }
 
     getExecutablePath(family: string, version: Version): string {

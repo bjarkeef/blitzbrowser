@@ -1,4 +1,4 @@
-FROM ghcr.io/puppeteer/puppeteer:25.16.0
+FROM ghcr.io/puppeteer/puppeteer:25.16.0@sha256:956a72e3d523c76606efaad23392fbe33950370189f749715222c7427f57392b
 
 USER root
 
@@ -31,7 +31,7 @@ RUN npm ci
 # Chrome security release doesn't wait for a puppeteer release (puppeteer
 # 25.16.0 bundles 156.0.8078.47). Bump this with each stable update:
 # https://googlechromelabs.github.io/chrome-for-testing/last-known-good-versions.json
-ARG CHROME_VERSION=157.0.8103.38
+ARG CHROME_VERSION=159.0.8154.112
 RUN npx --no-install @puppeteer/browsers install chrome@${CHROME_VERSION} --path /home/pptruser/.cache/puppeteer
 ENV PUPPETEER_EXECUTABLE_PATH=/home/pptruser/.cache/puppeteer/chrome/linux-${CHROME_VERSION}/chrome-linux64/chrome
 

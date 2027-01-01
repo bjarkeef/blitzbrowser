@@ -35,6 +35,7 @@ for (const [addr, prefix] of [
   ['::', 96], // unspecified, loopback and IPv4-compatible (::a.b.c.d)
   ['64:ff9b::', 96], // NAT64
   ['64:ff9b:1::', 48], // local-use NAT64
+  ['2001::', 32], // Teredo: embeds an IPv4 address
   ['2001:db8::', 32], // documentation
   ['2002::', 16], // 6to4: embeds an IPv4 address, private ones included
   ['fec0::', 10], // site-local (deprecated)

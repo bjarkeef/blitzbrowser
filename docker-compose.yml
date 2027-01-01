@@ -4,38 +4,40 @@ services:
       context: ./blitzbrowser 
       dockerfile: Dockerfile
     ports:
-      - "9999:9999"
+      - "127.0.0.1:9999:9999"
     volumes:
       - ./blitzbrowser-data:/blitzbrowser
     environment:
-      API_KEY: asd
+      API_KEY: ${API_KEY:?Set API_KEY}
       # S3_ENDPOINT: http://s3:9000
-      # S3_ACCESS_KEY_ID: rustfsadmin
-      # S3_SECRET_ACCESS_KEY: rustfsadmin
+      # S3_ACCESS_KEY_ID: ${S3_ACCESS_KEY_ID}
+      # S3_SECRET_ACCESS_KEY: ${S3_SECRET_ACCESS_KEY}
       # S3_USER_DATA_BUCKET: user-data
       MAX_BROWSER_INSTANCES: 12
     shm_size: "2gb"
+    # Longer than SHUTDOWN_DRAIN_MS (20 s) plus the 10 s a browser gets to close.
+    stop_grace_period: 40s
     restart: always
   dashboard:
     build:
       context: ./dashboard 
       dockerfile: Dockerfile
     ports:
-      - "3000:3000"
+      - "127.0.0.1:3000:3000"
     environment:
-      AUTH_KEY: 123
-      BLITZBROWSER_API_KEY: asd
+      AUTH_KEY: ${AUTH_KEY:?Set AUTH_KEY}
+      BLITZBROWSER_API_KEY: ${API_KEY:?Set API_KEY}
     restart: always
   s3:
     image: rustfs/rustfs
     ports:
-      - "9000:9000"
-      - "9001:9001"
+      - "127.0.0.1:9000:9000"
+      - "127.0.0.1:9001:9001"
     environment:
       RUSTFS_VOLUMES: /data
       RUSTFS_ADDRESS: :9000
-      RUSTFS_ACCESS_KEY: rustfsadmin
-      RUSTFS_SECRET_KEY: rustfsadmin
+      RUSTFS_ACCESS_KEY: ${S3_ACCESS_KEY_ID:?Set S3_ACCESS_KEY_ID}
+      RUSTFS_SECRET_KEY: ${S3_SECRET_ACCESS_KEY:?Set S3_SECRET_ACCESS_KEY}
       RUSTFS_CONSOLE_ENABLE: true
     restart: always
     volumes:

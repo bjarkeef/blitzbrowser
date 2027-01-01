@@ -6,6 +6,7 @@ import z from 'zod';
 import { Message, Tunnel } from '@blitzbrowser/tunnel';
 import { MaxBrowserReachedError } from 'src/errors/max-browser-reached.error';
 import { BrowserVersionService } from 'src/services/browser-version.service';
+import { safeClose, watchLiveness } from './websocket.util';
 
 export const PROXY_URL_QUERY_PARAM = 'proxyUrl';
 export const TIMEZONE_QUERY_PARAM = 'timezone';
@@ -18,7 +19,8 @@ export const BROWSER_VERSION_QUERY_PARAM = 'browserVersion';
 const ConnectionOptionQueryParams = z.object({
   proxy_url: z.url().optional(),
   timezone: z.string().optional(),
-  user_data_id: z.string().optional(),
+  // Becomes a folder name or a storage key.
+  user_data_id: z.string().regex(/^[A-Za-z0-9_-]{1,64}$/).optional(),
   user_data_read_only: z.boolean().optional().default(false),
   live_view: z.boolean().optional().default(false),
   browser_family: z.string().optional().default('chrome'),
@@ -27,10 +29,29 @@ const ConnectionOptionQueryParams = z.object({
 
 type ConnectionOptionQueryParams = z.infer<typeof ConnectionOptionQueryParams>;
 
+const ALL_OPTIONS = [
+  PROXY_URL_QUERY_PARAM, TIMEZONE_QUERY_PARAM, USER_DATA_ID_QUERY_PARAM, USER_DATA_READ_ONLY_QUERY_PARAM,
+  LIVE_VIEW_QUERY_PARAM, BROWSER_FAMILY_QUERY_PARAM, BROWSER_VERSION_QUERY_PARAM,
+];
+
+/** The first connection option in the URL that this server doesn't accept (ALLOWED_CONNECTION_OPTIONS). */
+export function findRefusedOption(url: URL, allowed = process.env.ALLOWED_CONNECTION_OPTIONS ?? `${TIMEZONE_QUERY_PARAM},${LIVE_VIEW_QUERY_PARAM}`): string | undefined {
+  const allowed_options = allowed.split(',').map(s => s.trim());
+
+  return ALL_OPTIONS.find(option => url.searchParams.has(option) && !allowed_options.includes(option));
+}
+
 @Injectable()
 export class CDPWebSocketGateway implements OnModuleDestroy {
 
   private static readonly WAITING_BROWSER_TIMEOUT_MS = 10_000;
+
+  private static readonly PING_INTERVAL_MS = 3_000;
+
+  /** Well above how long a client's event loop can be busy with one large result. */
+  private static readonly CLIENT_SILENCE_TIMEOUT_MS = 30_000;
+
+  private static readonly MAX_BUFFERED_BYTES = 64 * 1024 * 1024;
 
   static readonly INTERNAL_SERVER_ERROR_CODE = 4000;
   static readonly BAD_REQUEST_CODE = 4002;
@@ -48,22 +69,50 @@ export class CDPWebSocketGateway implements OnModuleDestroy {
   }
 
   async connectCDP(cdp_websocket_client: WebSocket, url: URL) {
-    let tunnel: Tunnel;
+    const tunnel = new Tunnel();
+
+    // Registered before the first await: a client can leave while it waits for
+    // a browser, and nobody would close the one it is then given.
+    const client_gone = () => cdp_websocket_client.readyState !== WebSocket.OPEN;
+
+    cdp_websocket_client.on('close', () => {
+      tunnel.close();
+    });
+
+    watchLiveness(
+      cdp_websocket_client,
+      CDPWebSocketGateway.PING_INTERVAL_MS,
+      CDPWebSocketGateway.CLIENT_SILENCE_TIMEOUT_MS,
+      () => this.#logger.warn('Client stopped answering pings. Closing its connection.'),
+    );
 
     try {
-      const parsed_connection_options = this.#parseConnectionOptionQueryParams(url);
+      const refused_option = findRefusedOption(url);
 
-      if (!parsed_connection_options.success) {
-        cdp_websocket_client.close(CDPWebSocketGateway.BAD_REQUEST_CODE, parsed_connection_options.error.message.trim());
+      if (refused_option) {
+        safeClose(cdp_websocket_client, CDPWebSocketGateway.BAD_REQUEST_CODE, `Option ${refused_option} is turned off on this server.`);
         return;
       }
 
-      tunnel = new Tunnel();
+      const parsed_connection_options = this.#parseConnectionOptionQueryParams(url);
+
+      if (!parsed_connection_options.success) {
+        safeClose(cdp_websocket_client, CDPWebSocketGateway.BAD_REQUEST_CODE, parsed_connection_options.error.issues.map(i => `${i.path.join('.')}: ${i.message}`).join(', '));
+        return;
+      }
 
       tunnel.on('message', message => {
-        if (message.channel_id === BrowserInstance.CDP_CHANNEL_ID) {
-          cdp_websocket_client.send(message.data.toString('utf8'), { binary: false });
+        if (message.channel_id !== BrowserInstance.CDP_CHANNEL_ID || client_gone()) {
+          return;
         }
+
+        if (cdp_websocket_client.bufferedAmount > CDPWebSocketGateway.MAX_BUFFERED_BYTES) {
+          this.#logger.warn('Client reads too slowly. Closing its connection.');
+          cdp_websocket_client.terminate();
+          return;
+        }
+
+        cdp_websocket_client.send(message.data, { binary: false });
       });
 
       tunnel.once('closed', () => {
@@ -71,7 +120,7 @@ export class CDPWebSocketGateway implements OnModuleDestroy {
       })
 
       cdp_websocket_client.on('message', message => {
-        tunnel.receiveMessage(Message.of(BrowserInstance.CDP_CHANNEL_ID, message.toString('utf8')));
+        tunnel.receiveMessage(Message.of(BrowserInstance.CDP_CHANNEL_ID, message as Buffer));
       });
 
       const { browser_family, browser_version } = parsed_connection_options.data;
@@ -86,24 +135,16 @@ export class CDPWebSocketGateway implements OnModuleDestroy {
         }
       } catch (e) {
         this.#logger.error(`Error while checking browser version: ${e}`);
-        cdp_websocket_client.close(CDPWebSocketGateway.BAD_REQUEST_CODE, typeof e === 'string' ? e : 'Error with browser version manager.');
+        safeClose(cdp_websocket_client, CDPWebSocketGateway.BAD_REQUEST_CODE, typeof e === 'string' ? e : 'Error with browser version manager.');
         return;
       }
 
-      const browser_instance: BrowserInstance = await this.#getBrowserInstance();
+      const browser_instance = await this.#getBrowserInstance(client_gone);
 
-      const ping_interval_id = setInterval(() => {
-        cdp_websocket_client.ping();
-      }, 3000);
-
-      cdp_websocket_client.on('close', () => {
-        clearInterval(ping_interval_id);
-        tunnel.close();
-      });
-
-      cdp_websocket_client.on('error', err => {
-        this.#logger.error(`Error with cdp websocket.`, err?.stack || err);
-      });
+      if (!browser_instance) {
+        this.#logger.log('Client left while waiting for a browser instance.');
+        return;
+      }
 
       browser_instance.connectTunnel(tunnel);
 
@@ -122,37 +163,41 @@ export class CDPWebSocketGateway implements OnModuleDestroy {
       this.#logger.log('Sent connection options');
     } catch (e) {
       if (e instanceof MaxBrowserReachedError) {
-        tunnel.close();
-        cdp_websocket_client.close(CDPWebSocketGateway.NO_BROWSER_INSTANCE_AVAILABLE, 'No browser instance available.');
+        safeClose(cdp_websocket_client, CDPWebSocketGateway.NO_BROWSER_INSTANCE_AVAILABLE, 'No browser instance available.');
         return;
       }
 
       this.#logger.error(`Error while handling client websocket.`, e?.stack || e)
 
-      cdp_websocket_client.close(CDPWebSocketGateway.INTERNAL_SERVER_ERROR_CODE, e?.stack || e);
-      return;
+      safeClose(cdp_websocket_client, CDPWebSocketGateway.INTERNAL_SERVER_ERROR_CODE, 'Internal error.');
     }
   }
 
-  async #getBrowserInstance(): Promise<BrowserInstance> {
+  /** Waits for a free slot. Undefined when the client left meanwhile. */
+  async #getBrowserInstance(client_gone: () => boolean): Promise<BrowserInstance | undefined> {
     const start = Date.now();
 
     while (start + CDPWebSocketGateway.WAITING_BROWSER_TIMEOUT_MS > Date.now()) {
+      if (client_gone()) {
+        return undefined;
+      }
+
       try {
         const browser_instance = this.browser_pool_service.createBrowserInstance();
 
         if (browser_instance) {
           return browser_instance;
         }
+
+        break; // Shutting down.
       } catch (e) {
-        if (e instanceof MaxBrowserReachedError) {
-          await new Promise((resolve) => {
-            setTimeout(resolve, 100);
-          });
-          continue;
-        } else {
+        if (!(e instanceof MaxBrowserReachedError)) {
           throw e;
         }
+
+        await new Promise((resolve) => {
+          setTimeout(resolve, 100);
+        });
       }
     }
 
